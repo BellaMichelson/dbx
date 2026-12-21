@@ -66,7 +66,7 @@ import type { PluginUiStorageItemRef, SqlFileFailureLogExportPayload, SqlFileFai
 import { FAILURE_LOG_TEXT_TOO_LARGE } from "@/lib/export/failureLogExport";
 import { saveTextFile } from "@/lib/export/saveTextFile";
 import { functionDiffsToWire, functionInfoFromWire, schemaDiffPreparationFromWire, schemaDiffPreparationToWire, type FunctionInfoWire, type SchemaDiffPreparationWire } from "./functionInfoTransport";
-import type { OracleRoutineSnapshot, OracleRoutineOperation, OracleRoutineOperationObservation, OracleRoutineSaveInput, OracleRoutinePlanInput, OracleRoutinePlan, OracleRoutineReadOptions } from "@/types/schemaDiff";
+import type { OracleRoutineSnapshot, OracleRoutineOperation, OracleRoutineOperationObservation, OracleRoutineSaveInput, OracleRoutinePlanInput, OracleRoutinePlan, OracleRoutineReadOptions, SchemaDiffDeployPhase } from "@/types/schemaDiff";
 
 export function databaseBackupCommand<T = unknown>(command: DatabaseBackupCommand): Promise<T> {
   return post("/api/database-backups", command);
@@ -2006,14 +2006,62 @@ export async function executeScript(connectionId: string, database: string, sql:
   });
 }
 
-export async function executeScriptWith2pc(connectionId: string, database: string, statements: string[], schema?: string, destructiveConfirmed = false): Promise<any> {
+export async function executeScriptWith2pc(connectionId: string, database: string, statements: string[], schema?: string, destructiveConfirmed = false, executionId?: string): Promise<any> {
   return post("/api/query/execute-script-2pc", {
     connectionId,
     database,
     statements,
     schema,
     destructiveConfirmed,
+    executionId,
   });
+}
+
+export interface SchemaDiffDeployProgressEvent {
+  executionId: string;
+  eventIndex: number;
+  statementIndex: number;
+  total: number;
+  phase: SchemaDiffDeployPhase;
+  sql: string;
+  executionTimeMs: number;
+  error?: string;
+}
+
+/** Subscribe to the per-execution SSE stream before starting a deploy. */
+export async function subscribeSchemaDiffDeployProgress(
+  executionId: string,
+  onProgress: (event: SchemaDiffDeployProgressEvent) => void,
+): Promise<() => void> {
+  const source = new EventSource(apiUrl(`/api/query/schema-diff-deploy-progress/${encodeURIComponent(executionId)}`));
+  source.onmessage = (message) => {
+    try {
+      const event = JSON.parse(message.data) as SchemaDiffDeployProgressEvent;
+      if (event.executionId === executionId) onProgress(event);
+    } catch {
+      /* ignore malformed progress payloads */
+    }
+  };
+  return () => source.close();
+}
+
+export async function executeScriptWith2pcWithProgress(
+  connectionId: string,
+  database: string,
+  statements: string[],
+  onProgress: (event: SchemaDiffDeployProgressEvent) => void,
+  schema?: string,
+  destructiveConfirmed = false,
+  executionId = uuid(),
+): Promise<any> {
+  const unlisten = await subscribeSchemaDiffDeployProgress(executionId, onProgress);
+  try {
+    return await executeScriptWith2pc(connectionId, database, statements, schema, destructiveConfirmed, executionId);
+  } finally {
+    // Give the terminal event a moment to arrive over SSE before closing.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    unlisten();
+  }
 }
 
 export async function executeInTransaction(connectionId: string, database: string, statements: string[], schema?: string, catalog?: string, boundStatements?: BlobBoundStatement[]): Promise<QueryResult> {

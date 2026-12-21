@@ -933,6 +933,10 @@ async fn serve() -> Result<(), String> {
         .route("/query/execute-script", post(routes::query::execute_script))
         .route("/query/execute-in-transaction", post(routes::query::execute_in_transaction))
         .route("/query/execute-script-2pc", post(routes::query::execute_script_with_2pc))
+        .route(
+            "/query/schema-diff-deploy-progress/{executionId}",
+            get(routes::query::schema_diff_deploy_progress),
+        )
         .route("/query/analyze-sql-references", post(routes::query::analyze_sql_references))
         .route("/query/analyze-sql-syntax", post(routes::query::analyze_sql_syntax))
         .route("/query/analyze-sql-editor", post(routes::query::analyze_sql_editor))

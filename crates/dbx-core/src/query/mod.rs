@@ -6449,6 +6449,78 @@ pub struct SchemaDiffDeployResult {
     pub metadata: serde_json::Value,
 }
 
+/// Real per-statement progress emitted while a schema-diff deploy runs.
+///
+/// `phase` is one of `statement-start`, `statement-success`, `statement-failure`,
+/// `committing`, `committed`, `rolling-back`, `rolled-back`. Commit/rollback
+/// phases carry `statement_index == statement_index::MAX` and an empty `sql`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchemaDiffDeployProgress {
+    pub execution_id: String,
+    pub event_index: usize,
+    pub statement_index: usize,
+    pub total: usize,
+    pub phase: String,
+    pub sql: String,
+    pub execution_time_ms: u128,
+    pub error: Option<String>,
+}
+
+pub type SchemaDiffDeployProgressCallback = Arc<dyn Fn(SchemaDiffDeployProgress) + Send + Sync>;
+
+/// Lightweight observation emitted by the transaction executors. They stay
+/// unaware of transport details such as execution IDs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeployStatementProgress {
+    pub statement_index: usize,
+    pub total: usize,
+    pub phase: DeployStatementPhase,
+    pub sql: String,
+    pub execution_time_ms: u128,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeployStatementPhase {
+    Start,
+    Success,
+    Failure,
+}
+
+impl DeployStatementPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeployStatementPhase::Start => "statement-start",
+            DeployStatementPhase::Success => "statement-success",
+            DeployStatementPhase::Failure => "statement-failure",
+        }
+    }
+}
+
+pub type DeployStatementProgressCallback = Arc<dyn Fn(DeployStatementProgress) + Send + Sync>;
+
+fn report_deploy_statement_progress(
+    observer: Option<&DeployStatementProgressCallback>,
+    statement_index: usize,
+    total: usize,
+    phase: DeployStatementPhase,
+    sql: &str,
+    started_at: std::time::Instant,
+    error: Option<String>,
+) {
+    if let Some(observer) = observer {
+        observer(DeployStatementProgress {
+            statement_index,
+            total,
+            phase,
+            sql: sql.to_string(),
+            execution_time_ms: started_at.elapsed().as_millis(),
+            error,
+        });
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SchemaDiffAtomicity {
     GuaranteedRollback,
@@ -6596,6 +6668,61 @@ pub async fn execute_schema_diff_deploy(
     schema: Option<&str>,
     destructive_confirmed: bool,
 ) -> SchemaDiffDeployResult {
+    execute_schema_diff_deploy_observed(state, connection_id, database, statements, schema, destructive_confirmed, None, None)
+        .await
+}
+
+/// Deploy with a real per-statement progress observer.
+///
+/// `execution_id` correlates events for one UI execution; `progress` receives
+/// statement start/success/failure plus commit/rollback phases. The observer
+/// never changes statement splitting, transaction boundaries or error policy.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_schema_diff_deploy_observed(
+    state: &AppState,
+    connection_id: &str,
+    database: &str,
+    statements: &[String],
+    schema: Option<&str>,
+    destructive_confirmed: bool,
+    execution_id: Option<&str>,
+    progress: Option<&SchemaDiffDeployProgressCallback>,
+) -> SchemaDiffDeployResult {
+    let execution_id = execution_id.filter(|id| !id.trim().is_empty()).unwrap_or("deploy").to_string();
+    let event_index = Arc::new(AtomicUsize::new(0));
+    let statement_observer: Option<DeployStatementProgressCallback> = progress.map(|reporter| {
+        let execution_id = execution_id.clone();
+        let event_index = Arc::clone(&event_index);
+        let reporter = Arc::clone(reporter);
+        Arc::new(move |event: DeployStatementProgress| {
+            let index = event_index.fetch_add(1, Ordering::SeqCst);
+            reporter(SchemaDiffDeployProgress {
+                execution_id: execution_id.clone(),
+                event_index: index,
+                statement_index: event.statement_index,
+                total: event.total,
+                phase: event.phase.as_str().to_string(),
+                sql: event.sql,
+                execution_time_ms: event.execution_time_ms,
+                error: event.error,
+            });
+        }) as DeployStatementProgressCallback
+    });
+    let emit_phase = |phase: &str, total: usize, error: Option<String>| {
+        if let Some(reporter) = progress {
+            let index = event_index.fetch_add(1, Ordering::SeqCst);
+            reporter(SchemaDiffDeployProgress {
+                execution_id: execution_id.clone(),
+                event_index: index,
+                statement_index: usize::MAX,
+                total,
+                phase: phase.to_string(),
+                sql: String::new(),
+                execution_time_ms: 0,
+                error,
+            });
+        }
+    };
     let tx_id = format!("deploy_{}", uuid::Uuid::new_v4());
     let now = chrono::Utc::now().to_rfc3339();
     let db_type = connection_database_type(state, connection_id).await;
@@ -6699,10 +6826,21 @@ pub async fn execute_schema_diff_deploy(
         { state.pool_handle(&pool_key).await.as_ref().is_some_and(pool_kind_has_transactional_path) };
     let atomicity = classify_schema_diff_atomicity(db_type, &parsed, has_transactional_path);
 
-    match execute_statements_in_transaction_on_pool(state, &pool_key, connection_id, database, &parsed, schema, None)
-        .await
+    match execute_statements_in_transaction_on_pool_with_progress(
+        state,
+        &pool_key,
+        connection_id,
+        database,
+        &parsed,
+        schema,
+        None,
+        statement_observer.as_ref(),
+    )
+    .await
     {
-        Ok(result) => SchemaDiffDeployResult {
+        Ok(result) => {
+            emit_phase("committed", parsed.len(), None);
+            SchemaDiffDeployResult {
             transaction_id: tx_id,
             status: crate::two_phase_commit::TransactionStatus::Committed.as_str().to_string(),
             participants: vec![participant],
@@ -6717,9 +6855,15 @@ pub async fn execute_schema_diff_deploy(
                 "affected_rows": result.affected_rows,
                 "execution_time_ms": result.execution_time_ms,
             }),
-        },
+            }
+        }
         Err(e) => {
             let (status, executed_count) = schema_diff_failure_outcome(atomicity, &e, parsed.len());
+            emit_phase(
+                if status == crate::two_phase_commit::TransactionStatus::RolledBack { "rolled-back" } else { "mixed" },
+                parsed.len(),
+                Some(e.clone()),
+            );
             SchemaDiffDeployResult {
                 transaction_id: tx_id,
                 status: status.as_str().to_string(),
@@ -6808,7 +6952,7 @@ pub async fn execute_statements_in_transaction_on_pool(
     schema: Option<&str>,
     catalog: Option<&str>,
 ) -> Result<db::QueryResult, String> {
-    execute_statements_in_transaction_on_pool_typed(
+    execute_statements_in_transaction_on_pool_with_progress(
         state,
         pool_key,
         connection_id,
@@ -6817,6 +6961,32 @@ pub async fn execute_statements_in_transaction_on_pool(
         schema,
         catalog,
         None,
+    )
+    .await
+}
+
+/// Same as [`execute_statements_in_transaction_on_pool`] with a per-statement
+/// observer. The callback never affects transaction control flow.
+pub async fn execute_statements_in_transaction_on_pool_with_progress(
+    state: &AppState,
+    pool_key: &str,
+    connection_id: &str,
+    database: &str,
+    statements: &[String],
+    schema: Option<&str>,
+    catalog: Option<&str>,
+    progress: Option<&DeployStatementProgressCallback>,
+) -> Result<db::QueryResult, String> {
+    execute_statements_in_transaction_on_pool_typed_with_progress(
+        state,
+        pool_key,
+        connection_id,
+        database,
+        statements,
+        schema,
+        catalog,
+        None,
+        progress,
     )
     .await
     .map_err(QueryExecutionError::into_legacy_string)
@@ -6832,6 +7002,32 @@ pub async fn execute_statements_in_transaction_on_pool_typed(
     schema: Option<&str>,
     catalog: Option<&str>,
     timeout_secs: Option<u64>,
+) -> Result<db::QueryResult, QueryExecutionError> {
+    execute_statements_in_transaction_on_pool_typed_with_progress(
+        state,
+        pool_key,
+        connection_id,
+        database,
+        statements,
+        schema,
+        catalog,
+        timeout_secs,
+        None,
+    )
+    .await
+}
+
+/// Typed variant that observes each statement without changing the transaction.
+pub async fn execute_statements_in_transaction_on_pool_typed_with_progress(
+    state: &AppState,
+    pool_key: &str,
+    connection_id: &str,
+    database: &str,
+    statements: &[String],
+    schema: Option<&str>,
+    catalog: Option<&str>,
+    timeout_secs: Option<u64>,
+    progress: Option<&DeployStatementProgressCallback>,
 ) -> Result<db::QueryResult, QueryExecutionError> {
     let db_type = connection_database_type(state, connection_id).await;
 
@@ -6860,7 +7056,17 @@ pub async fn execute_statements_in_transaction_on_pool_typed(
     let result = match path {
         Some(BatchTransactionPath::Pg(pool)) => {
             let cancel_context = state.get_postgres_cancel_context(pool_key).await;
-            exec_tx_pg_inner(pool, db_type, statements, schema, start, operation_budget.clone(), cancel_context).await
+            exec_tx_pg_inner(
+                pool,
+                db_type,
+                statements,
+                schema,
+                start,
+                operation_budget.clone(),
+                cancel_context,
+                progress,
+            )
+            .await
         }
         Some(BatchTransactionPath::Mysql(pool)) => exec_tx_mysql_inner(
             state,
@@ -6872,11 +7078,12 @@ pub async fn execute_statements_in_transaction_on_pool_typed(
             mysql_catalog_dialect,
             catalog,
             database,
+            progress,
         )
         .await
         .map_err(Into::into),
         Some(BatchTransactionPath::Sqlite(pool)) => {
-            exec_tx_sqlite_inner(pool, statements, start, &operation_budget).await.map_err(Into::into)
+            exec_tx_sqlite_inner(pool, statements, start, &operation_budget, progress).await.map_err(Into::into)
         }
         Some(BatchTransactionPath::Agent(client)) => {
             let result = exec_tx_agent_inner(
@@ -6887,6 +7094,7 @@ pub async fn execute_statements_in_transaction_on_pool_typed(
                 schema,
                 start,
                 &operation_budget,
+                progress,
             )
             .await;
             if let Err(error) = result.as_ref() {
@@ -6897,9 +7105,18 @@ pub async fn execute_statements_in_transaction_on_pool_typed(
         }
         Some(BatchTransactionPath::Explicit) => {
             let mysql_dialect = connection_mysql_query_dialect(state, connection_id).await;
-            exec_tx_explicit_inner(state, pool_key, mysql_dialect, Some(database), statements, schema, start)
-                .await
-                .map_err(Into::into)
+            exec_tx_explicit_inner(
+                state,
+                pool_key,
+                mysql_dialect,
+                Some(database),
+                statements,
+                schema,
+                start,
+                progress,
+            )
+            .await
+            .map_err(Into::into)
         }
         Some(BatchTransactionPath::Unsupported) => Err(
             "The active backend cannot provide a rollbackable transaction for a batch; run without use_transaction."
@@ -6992,6 +7209,7 @@ async fn exec_tx_pg_inner(
     start: std::time::Instant,
     budget: DbOperationBudget,
     cancel_context: Option<db::postgres::PostgresCancelContext>,
+    progress: Option<&DeployStatementProgressCallback>,
 ) -> Result<db::QueryResult, QueryExecutionError> {
     let mut client = db::postgres::checkout_postgres_client(&pool, None, budget.checkout_timeout)
         .await
@@ -7008,7 +7226,7 @@ async fn exec_tx_pg_inner(
         .await
         .map_err(|e| format!("SET search_path failed: {}", e))?;
     }
-    let tx_result = exec_tx_pg_statements(&mut client, statements, &budget, cancel_context).await;
+    let tx_result = exec_tx_pg_statements(&mut client, statements, &budget, cancel_context, progress).await;
 
     // GaussDB/openGauss reject PostgreSQL's RESET search_path syntax.
     let reset_result = if had_schema {
@@ -7055,6 +7273,7 @@ async fn exec_tx_pg_statements(
     statements: &[String],
     budget: &DbOperationBudget,
     cancel_context: Option<db::postgres::PostgresCancelContext>,
+    progress: Option<&DeployStatementProgressCallback>,
 ) -> Result<u64, QueryExecutionError> {
     let statements =
         statements.iter().map(|sql| db::postgres::encode_postgres_sql(client, sql)).collect::<Result<Vec<_>, _>>()?;
@@ -7066,6 +7285,8 @@ async fn exec_tx_pg_statements(
         .map_err(|e| format!("Failed to begin transaction: {}", e))?;
     let mut total_affected: u64 = 0;
     for (i, sql) in statements.iter().enumerate() {
+        let statement_started = std::time::Instant::now();
+        report_deploy_statement_progress(progress, i, statements.len(), DeployStatementPhase::Start, sql, statement_started, None);
         let pg_cancel_token = tx.client().cancel_token();
         let mut is_server_error = false;
         let affected = db::postgres::wait_postgres_operation(
@@ -7081,8 +7302,28 @@ async fn exec_tx_pg_statements(
             },
         )
         .await
-        .map_err(|e| postgres_transaction_statement_error(i + 1, &e, sql, is_server_error))?;
+        .map_err(|e| {
+            report_deploy_statement_progress(
+                progress,
+                i,
+                statements.len(),
+                DeployStatementPhase::Failure,
+                sql,
+                statement_started,
+                Some(e.clone()),
+            );
+            postgres_transaction_statement_error(i + 1, &e, sql, is_server_error)
+        })?;
         total_affected += affected;
+        report_deploy_statement_progress(
+            progress,
+            i,
+            statements.len(),
+            DeployStatementPhase::Success,
+            sql,
+            statement_started,
+            None,
+        );
     }
     tokio::time::timeout(budget.cleanup_timeout, tx.commit())
         .await
@@ -7101,6 +7342,7 @@ async fn exec_tx_mysql_inner(
     catalog_dialect: Option<db::mysql::MySqlCatalogDialect>,
     catalog: Option<&str>,
     database: &str,
+    progress: Option<&DeployStatementProgressCallback>,
 ) -> Result<db::QueryResult, String> {
     let mut conn = db::mysql::get_conn_with_health_check_with_timeout(&pool, budget.checkout_timeout).await?;
     apply_oceanbase_mysql_session_timeout(state, pool_key, &mut conn, budget.query_timeout).await?;
@@ -7114,9 +7356,31 @@ async fn exec_tx_mysql_inner(
     .await?;
     let mut total_affected: u64 = 0;
     for (i, sql) in statements.iter().enumerate() {
+        let statement_started = std::time::Instant::now();
+        report_deploy_statement_progress(progress, i, statements.len(), DeployStatementPhase::Start, sql, statement_started, None);
         match mysql_query_iter_with_timeout(&mut conn, sql, budget.query_timeout).await {
-            Ok(affected) => total_affected += affected,
+            Ok(affected) => {
+                total_affected += affected;
+                report_deploy_statement_progress(
+                    progress,
+                    i,
+                    statements.len(),
+                    DeployStatementPhase::Success,
+                    sql,
+                    statement_started,
+                    None,
+                );
+            }
             Err(e) => {
+                report_deploy_statement_progress(
+                    progress,
+                    i,
+                    statements.len(),
+                    DeployStatementPhase::Failure,
+                    sql,
+                    statement_started,
+                    Some(e.clone()),
+                );
                 let _ = mysql_query_drop_with_timeout(&mut conn, "ROLLBACK", budget.cleanup_timeout, "ROLLBACK failed")
                     .await;
                 return Err(query_error_with_omitted_sql_context(&format!("Statement {} failed: {}", i + 1, e), sql));
@@ -7177,11 +7441,13 @@ async fn exec_tx_sqlite_inner(
     statements: &[String],
     start: std::time::Instant,
     budget: &DbOperationBudget,
+    progress: Option<&DeployStatementProgressCallback>,
 ) -> Result<db::QueryResult, String> {
     let statements = statements.to_vec();
     let query_timeout = budget.query_timeout;
+    let progress_owned = progress.cloned();
     if let Some(worker) = pool.worker() {
-        return exec_tx_sqlite_worker_inner(worker, statements, start, query_timeout).await;
+        return exec_tx_sqlite_worker_inner(worker, statements, start, query_timeout, progress_owned.as_ref()).await;
     }
     tokio::task::spawn_blocking(move || {
         pool.with_connection(|conn| {
@@ -7248,11 +7514,41 @@ async fn exec_tx_sqlite_inner(
                     if let Some(timeout) = query_timeout {
                         if start.elapsed() >= timeout {
                             timeout_error = Some(format!("Query timed out after {} seconds", timeout.as_secs()));
+                            report_deploy_statement_progress(
+                                progress_owned.as_ref(),
+                                i,
+                                statements.len(),
+                                DeployStatementPhase::Failure,
+                                sql,
+                                start,
+                                Some(timeout_error.clone().unwrap_or_default()),
+                            );
                             return Err(());
                         }
                     }
+                    let statement_started = std::time::Instant::now();
+                    report_deploy_statement_progress(
+                        progress_owned.as_ref(),
+                        i,
+                        statements.len(),
+                        DeployStatementPhase::Start,
+                        sql,
+                        statement_started,
+                        None,
+                    );
                     match conn.execute_batch(sql) {
-                        Ok(_) => total_affected += conn.changes(),
+                        Ok(_) => {
+                            total_affected += conn.changes();
+                            report_deploy_statement_progress(
+                                progress_owned.as_ref(),
+                                i,
+                                statements.len(),
+                                DeployStatementPhase::Success,
+                                sql,
+                                statement_started,
+                                None,
+                            );
+                        }
                         Err(e) => {
                             // The watchdog interrupt aborts the statement with
                             // SQLITE_INTERRUPT; surface it as a query timeout
@@ -7285,12 +7581,31 @@ async fn exec_tx_sqlite_inner(
                                     "Query timed out after {} seconds",
                                     query_timeout.unwrap_or_default().as_secs()
                                 ));
+                                report_deploy_statement_progress(
+                                    progress_owned.as_ref(),
+                                    i,
+                                    statements.len(),
+                                    DeployStatementPhase::Failure,
+                                    sql,
+                                    statement_started,
+                                    Some(timeout_error.clone().unwrap_or_default()),
+                                );
                                 return Err(());
                             }
-                            statement_error = Some(query_error_with_omitted_sql_context(
+                            let statement_error_text = query_error_with_omitted_sql_context(
                                 &format!("Statement {} failed: {}", i + 1, e),
                                 sql,
-                            ));
+                            );
+                            report_deploy_statement_progress(
+                                progress_owned.as_ref(),
+                                i,
+                                statements.len(),
+                                DeployStatementPhase::Failure,
+                                sql,
+                                statement_started,
+                                Some(statement_error_text.clone()),
+                            );
+                            statement_error = Some(statement_error_text);
                             return Err(());
                         }
                     }
@@ -7361,7 +7676,9 @@ async fn exec_tx_sqlite_worker_inner(
     statements: Vec<String>,
     start: std::time::Instant,
     query_timeout: Option<Duration>,
+    progress: Option<&DeployStatementProgressCallback>,
 ) -> Result<db::QueryResult, String> {
+    let progress = progress.cloned();
     // Detached like the local spawn_blocking path, so a dropped caller cannot leave the
     // worker connection inside an open transaction. One session keeps other requests out.
     tokio::spawn(async move {
@@ -7378,16 +7695,62 @@ async fn exec_tx_sqlite_worker_inner(
         let outcome: Result<db::QueryResult, String> = async {
             let mut total_affected = 0;
             for (i, sql) in statements.iter().enumerate() {
-                within_budget()?;
-                total_affected += session
+                if let Err(error) = within_budget() {
+                    report_deploy_statement_progress(
+                        progress.as_ref(),
+                        i,
+                        statements.len(),
+                        DeployStatementPhase::Failure,
+                        sql,
+                        start,
+                        Some(error.clone()),
+                    );
+                    return Err(error);
+                }
+                let statement_started = std::time::Instant::now();
+                report_deploy_statement_progress(
+                    progress.as_ref(),
+                    i,
+                    statements.len(),
+                    DeployStatementPhase::Start,
+                    sql,
+                    statement_started,
+                    None,
+                );
+                let affected = session
                     .query(sql, None)
                     .await
                     .map_err(|e| {
-                        query_error_with_omitted_sql_context(&format!("Statement {} failed: {}", i + 1, e), sql)
+                        let error = query_error_with_omitted_sql_context(
+                            &format!("Statement {} failed: {}", i + 1, e),
+                            sql,
+                        );
+                        report_deploy_statement_progress(
+                            progress.as_ref(),
+                            i,
+                            statements.len(),
+                            DeployStatementPhase::Failure,
+                            sql,
+                            statement_started,
+                            Some(error.clone()),
+                        );
+                        error
                     })?
                     .affected_rows;
+                total_affected += affected;
+                report_deploy_statement_progress(
+                    progress.as_ref(),
+                    i,
+                    statements.len(),
+                    DeployStatementPhase::Success,
+                    sql,
+                    statement_started,
+                    None,
+                );
             }
-            within_budget()?;
+            if let Err(error) = within_budget() {
+                return Err(error);
+            }
             let committed = session.query("COMMIT", None).await.map_err(|e| format!("COMMIT failed: {e}"))?;
             Ok(db::QueryResult {
                 affected_rows: total_affected,
@@ -7413,6 +7776,7 @@ async fn exec_tx_explicit_inner(
     statements: &[String],
     schema: Option<&str>,
     start: std::time::Instant,
+    progress: Option<&DeployStatementProgressCallback>,
 ) -> Result<db::QueryResult, String> {
     do_execute(
         state,
@@ -7429,13 +7793,37 @@ async fn exec_tx_explicit_inner(
 
     let mut total_affected: u64 = 0;
     for (i, sql) in statements.iter().enumerate() {
+        let statement_started = std::time::Instant::now();
+        report_deploy_statement_progress(progress, i, statements.len(), DeployStatementPhase::Start, sql, statement_started, None);
         match do_execute(state, pool_key, mysql_dialect, database, sql, schema, None, QueryExecutionOptions::default())
             .await
         {
             Ok(result) => {
                 total_affected += result.affected_rows;
+                report_deploy_statement_progress(
+                    progress,
+                    i,
+                    statements.len(),
+                    DeployStatementPhase::Success,
+                    sql,
+                    statement_started,
+                    None,
+                );
             }
             Err(e) => {
+                let error = query_error_with_omitted_sql_context(
+                    &format!("Statement {} failed: {}", i + 1, e),
+                    sql,
+                );
+                report_deploy_statement_progress(
+                    progress,
+                    i,
+                    statements.len(),
+                    DeployStatementPhase::Failure,
+                    sql,
+                    statement_started,
+                    Some(error.clone()),
+                );
                 if let Err(rb_err) = do_execute(
                     state,
                     pool_key,
@@ -7450,7 +7838,7 @@ async fn exec_tx_explicit_inner(
                 {
                     log::error!("ROLLBACK failed after statement {} error: {}", i + 1, rb_err);
                 }
-                return Err(query_error_with_omitted_sql_context(&format!("Statement {} failed: {}", i + 1, e), sql));
+                return Err(error);
             }
         }
     }
@@ -7488,6 +7876,7 @@ async fn exec_tx_agent_inner(
     schema: Option<&str>,
     start: std::time::Instant,
     budget: &DbOperationBudget,
+    progress: Option<&DeployStatementProgressCallback>,
 ) -> Result<db::QueryResult, AgentCallError> {
     let execution_schema = schema_for_execution_context(db_type, schema);
     let rewritten_statements;
@@ -7500,9 +7889,37 @@ async fn exec_tx_agent_inner(
     } else {
         statements
     };
+    // The agent driver executes the whole batch in a single RPC; it cannot
+    // surface per-statement boundaries. Mark every statement as started up
+    // front and let the caller reconcile final states from the result, so the
+    // UI never shows a permanently "pending" list for this path.
+    if let Some(observer) = progress {
+        for (i, sql) in statements.iter().enumerate() {
+            observer(DeployStatementProgress {
+                statement_index: i,
+                total: statements.len(),
+                phase: DeployStatementPhase::Start,
+                sql: sql.clone(),
+                execution_time_ms: 0,
+                error: None,
+            });
+        }
+    }
     let mut client = client.lock().await;
     let result: db::QueryResult =
         client.execute_transaction_typed(database, statements, execution_schema, budget.query_timeout).await?;
+    if let Some(observer) = progress {
+        for (i, sql) in statements.iter().enumerate() {
+            observer(DeployStatementProgress {
+                statement_index: i,
+                total: statements.len(),
+                phase: DeployStatementPhase::Success,
+                sql: sql.clone(),
+                execution_time_ms: result.execution_time_ms,
+                error: None,
+            });
+        }
+    }
     Ok(db::QueryResult { execution_time_ms: start.elapsed().as_millis(), ..result })
 }
 

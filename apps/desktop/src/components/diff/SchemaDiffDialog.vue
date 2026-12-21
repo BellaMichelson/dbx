@@ -25,6 +25,8 @@ import SchemaDiffRoutineList from "@/components/diff/SchemaDiffRoutineList.vue";
 import SchemaDiffDdlPanel from "@/components/diff/SchemaDiffDdlPanel.vue";
 import SchemaDiffDeployStep from "@/components/diff/SchemaDiffDeployStep.vue";
 import SchemaDiffOptionsPanel from "@/components/diff/SchemaDiffOptionsPanel.vue";
+import SchemaSyncExecutionPanel from "@/components/diff/SchemaSyncExecutionPanel.vue";
+import { useSchemaSyncExecution } from "@/composables/useSchemaSyncExecution";
 import SideBySideTextDiff, { type TextDiffSide } from "@/components/common/SideBySideTextDiff.vue";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
@@ -191,6 +193,12 @@ const lastDiffResult = ref<SchemaDiffPreparation | null>(null);
 const targetDbVersion = ref<string | null>(null);
 const showResultDialog = ref(false);
 const deployResult = ref<DeployTxResult | null>(null);
+const showExecutionProgress = ref(false);
+const schemaSyncExecution = useSchemaSyncExecution({
+  onDisconnected: () => {
+    toast(t("schemaSync.disconnected"), 8000);
+  },
+});
 
 const partitionedDiffObjects = computed(() => partitionSchemaDiffObjectsByResultTab(diffObjects.value));
 const tableDiffObjects = computed(() => partitionedDiffObjects.value.tableObjects);
@@ -1426,8 +1434,24 @@ async function executeDeploySql() {
           });
           return buildContinueOnErrorDeployLog(results);
         }
-        const txLog = await api.executeScriptWith2pc(confirmed.connectionId, confirmed.database, [confirmed.sql], confirmed.schema, confirmed.destructive);
-        return txLog;
+        const executionId = globalThis.crypto?.randomUUID?.() ?? `deploy-${Date.now()}`;
+        showExecutionProgress.value = true;
+        try {
+          const { result } = await schemaSyncExecution.execute(
+            {
+              connectionId: confirmed.connectionId,
+              database: confirmed.database,
+              schema: confirmed.schema,
+              destructiveConfirmed: confirmed.destructive,
+              sql: confirmed.sql,
+              statements: [],
+            },
+            executionId,
+          );
+          return result;
+        } finally {
+          showExecutionProgress.value = false;
+        }
       },
     });
     if (failed === undefined) return;
@@ -2159,6 +2183,29 @@ const targetConnectionInfo = computed(() => {
               {{ t("diff.confirmDeploy") }}
             </Button>
           </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <!-- Live per-statement execution progress -->
+      <Dialog v-model:open="showExecutionProgress">
+        <DialogContent class="flex h-[min(70vh,620px)] max-w-[760px] flex-col" @interact-outside.prevent @escape-key-down.prevent>
+          <DialogHeader>
+            <DialogTitle>{{ t("diff.execute") }} · {{ schemaSyncExecution.executionId.value }}</DialogTitle>
+          </DialogHeader>
+          <SchemaSyncExecutionPanel
+            :statements="schemaSyncExecution.statements.value"
+            :transaction-status="schemaSyncExecution.transactionStatus.value"
+            :execution-id="schemaSyncExecution.executionId.value"
+            :running="schemaSyncExecution.running.value"
+            :overall-error="schemaSyncExecution.overallError.value"
+            :progress-percent="schemaSyncExecution.progressPercent.value"
+            :completed-count="schemaSyncExecution.completedCount.value"
+            :failed-count="schemaSyncExecution.failedCount.value"
+            :skipped-count="schemaSyncExecution.skippedCount.value"
+            :total-count="schemaSyncExecution.totalCount.value"
+            :is-committing="schemaSyncExecution.isCommitting.value"
+            :disconnected="schemaSyncExecution.disconnected.value"
+          />
         </DialogContent>
       </Dialog>
 

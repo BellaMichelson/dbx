@@ -704,21 +704,33 @@ pub async fn execute_script_with_2pc_core(
 
 #[tauri::command]
 pub async fn execute_script_with_2pc(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     connection_id: String,
     database: String,
     statements: Vec<String>,
     schema: Option<String>,
     destructive_confirmed: Option<bool>,
+    execution_id: Option<String>,
 ) -> Result<dbx_core::query::SchemaDiffDeployResult, String> {
-    let app: Arc<AppState> = (*state).clone();
-    Ok(execute_script_with_2pc_core(
-        app,
-        connection_id,
-        database,
-        statements,
-        schema,
+    let execution_id = execution_id.filter(|id| !id.trim().is_empty());
+    let progress = execution_id.as_ref().map(|execution_id| {
+        let app = app.clone();
+        let execution_id = execution_id.clone();
+        Arc::new(move |event: dbx_core::query::SchemaDiffDeployProgress| {
+            let _ = app.emit("schema-diff-deploy-progress", event);
+        }) as dbx_core::query::SchemaDiffDeployProgressCallback
+    });
+    let app_state: Arc<AppState> = (*state).clone();
+    Ok(dbx_core::query::execute_schema_diff_deploy_observed(
+        &app_state,
+        &connection_id,
+        &database,
+        &statements,
+        schema.as_deref(),
         destructive_confirmed.unwrap_or(false),
+        execution_id.as_deref(),
+        progress.as_ref(),
     )
     .await)
 }

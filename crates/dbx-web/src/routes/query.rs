@@ -89,6 +89,8 @@ pub struct ExecuteBatchRequest {
     pub catalog: Option<String>,
     pub timeout_secs: Option<u64>,
     pub destructive_confirmed: Option<bool>,
+    /// Correlates per-statement deploy progress events on the SSE channel.
+    pub execution_id: Option<String>,
     /// Opt-in single transaction for the whole batch (see
     /// [`dbx_core::query::execute_statements_with_transaction_option`]).
     pub use_transaction: Option<bool>,
@@ -1092,14 +1094,33 @@ pub async fn execute_script_with_2pc(
         return Err(AppError::from("Bound BLOB saves must use a supported save execution endpoint.".to_string()));
     }
     tracing::debug!(connection_id = %req.connection_id, "execute_script_with_2pc");
+    let execution_id = req.execution_id.as_deref().filter(|id| !id.trim().is_empty());
+    let progress: Option<dbx_core::query::SchemaDiffDeployProgressCallback> = if execution_id.is_some() {
+        let tx = {
+            let mut channels = state.sse_channels.write().await;
+            channels
+                .entry(execution_id.unwrap().to_string())
+                .or_insert_with(|| tokio::sync::broadcast::channel::<String>(256).0)
+                .clone()
+        };
+        Some(Arc::new(move |event: dbx_core::query::SchemaDiffDeployProgress| {
+            if let Ok(payload) = serde_json::to_string(&event) {
+                let _ = tx.send(payload);
+            }
+        }) as dbx_core::query::SchemaDiffDeployProgressCallback)
+    } else {
+        None
+    };
     // Single-connection real transaction (not per-statement auto-commit 2PC).
-    let result = dbx_core::query::execute_schema_diff_deploy(
+    let result = dbx_core::query::execute_schema_diff_deploy_observed(
         &state.app,
         &req.connection_id,
         &req.database,
         &req.statements,
         req.schema.as_deref(),
         req.destructive_confirmed.unwrap_or(false),
+        execution_id,
+        progress.as_ref(),
     )
     .await;
     if schema_diff_deploy_may_have_changed_schema(&result) {
@@ -1109,6 +1130,22 @@ pub async fn execute_script_with_2pc(
         }
     }
     Ok(Json(result))
+}
+
+/// SSE stream of per-statement schema-diff deploy progress for one execution.
+/// Clients subscribe before posting the deploy request so no event is missed.
+pub async fn schema_diff_deploy_progress(
+    State(state): State<Arc<WebState>>,
+    axum::extract::Path(execution_id): axum::extract::Path<String>,
+) -> Result<axum::response::Sse<impl futures::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>>, AppError> {
+    let tx = {
+        let mut channels = state.sse_channels.write().await;
+        channels
+            .entry(execution_id)
+            .or_insert_with(|| tokio::sync::broadcast::channel::<String>(256).0)
+            .clone()
+    };
+    Ok(crate::sse::sse_from_channel(tx.subscribe()))
 }
 
 fn schema_diff_deploy_may_have_changed_schema(result: &dbx_core::query::SchemaDiffDeployResult) -> bool {
@@ -1929,6 +1966,7 @@ mod tests {
             catalog: None,
             timeout_secs: None,
             destructive_confirmed: None,
+            execution_id: None,
             use_transaction: None,
         };
 
@@ -1956,6 +1994,7 @@ mod tests {
             catalog: None,
             timeout_secs: None,
             destructive_confirmed: None,
+            execution_id: None,
             use_transaction: None,
         };
 
@@ -1980,6 +2019,7 @@ mod tests {
             catalog: None,
             timeout_secs: None,
             destructive_confirmed: None,
+            execution_id: None,
             use_transaction: None,
         };
 
@@ -2006,6 +2046,7 @@ mod tests {
             catalog: None,
             timeout_secs: None,
             destructive_confirmed: None,
+            execution_id: None,
             use_transaction: None,
         };
 

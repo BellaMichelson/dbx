@@ -74,7 +74,7 @@ import { useTransferTaskStore, TransferTaskNameConflictError, nextTransferTaskCo
 import { useToast } from "@/composables/useToast";
 import type { CatalogInfo } from "@/types/database";
 import { createTransferDatabaseSql } from "./transferDatabase";
-import { DatabasePlus, ArrowRightLeft, ArrowLeftRight, Loader2, X } from "@lucide/vue";
+import { DatabasePlus, ArrowRightLeft, ArrowLeftRight, GitCompareArrows, Loader2, X } from "@lucide/vue";
 
 const { t } = useI18n();
 const { tasks, startDataTransferTask } = useExportTracker();
@@ -306,6 +306,7 @@ const confirmationPreview = shallowRef<api.TransferOwnershipPreview | null>(null
 const packageDeployment = shallowRef<OracleRoutineDeployment | null>(null);
 const packagePreparedInput = shallowRef<OracleRoutinePlanInput | null>(null);
 const packageComparisonLoading = ref(false);
+const structureSyncLoading = ref(false);
 const packagePreviewTab = ref("routines");
 const packageTableName = ref("");
 const packageTablePreview = computed(() => confirmationPreview.value?.structure?.tables.find((table) => table.sourceTable === packageTableName.value) ?? confirmationPreview.value?.structure?.tables[0]);
@@ -1174,6 +1175,75 @@ function swapSourceAndTarget() {
   targetTableNames.value = {};
   objectSearch.value = "";
   void loadObjects();
+}
+
+/**
+ * Hand the current source/target selection and table scope to the schema-diff
+ * wizard. Comparison only generates a reviewable script; the user still has to
+ * press Execute in the wizard, so no target write happens here.
+ */
+async function startStructureSync() {
+  if (!canStart.value || isSubmitting.value) return;
+  const source = store.getConfig(sourceConnectionId.value);
+  const target = store.getConfig(targetConnectionId.value);
+  if (!source || !target) return;
+  isSubmitting.value = true;
+  structureSyncLoading.value = true;
+  try {
+    const selectedTableNames = [...selectedTables.value];
+    const options = normalizeSchemaDiffCompareOptions(
+      {
+        tables: true,
+        views: false,
+        functions: false,
+        sequences: false,
+        rules: false,
+        owners: false,
+        selectedTables: selectedTableNames,
+      },
+      targetTransferType.value,
+    );
+    const session = startSchemaDiffSession(
+      {
+        sourceConnectionId: sourceConnectionId.value,
+        sourceDatabase: sourceDatabaseName.value,
+        sourceSchema: sourceSchema.value || sourceDatabaseName.value,
+        targetConnectionId: targetConnectionId.value,
+        targetDatabase: targetDatabaseName.value,
+        targetSchema: targetSchema.value || targetDatabaseName.value,
+        sourceDbType: source.db_type,
+        targetDbType: target.db_type,
+        sourceEngineDbType: transferDatabaseTypeForConnection(source),
+        targetEngineDbType: transferDatabaseTypeForConnection(target),
+        options,
+        ignoreComments: false,
+        label: `${getConnectionName(sourceConnectionId.value)} → ${getConnectionName(targetConnectionId.value)}`,
+      },
+      { tableListLoader: createSchemaDiffTableListLoader({ ensureConnected: (id) => store.ensureConnected(id), listTables: (id, database, schema) => api.listTables(id, database, schema) }) },
+    );
+    if (session.status === "running") {
+      await new Promise<void>((resolve) => {
+        const stop = watch(
+          () => session.status,
+          (status) => {
+            if (status !== "running") {
+              stop();
+              resolve();
+            }
+          },
+        );
+      });
+    }
+    if (session.status === "failed") {
+      toast(session.error ?? t("transfer.previewFailed", { message: "" }), 5000);
+      return;
+    }
+    openSchemaDiffSession(session.id);
+    open.value = false;
+  } finally {
+    structureSyncLoading.value = false;
+    isSubmitting.value = false;
+  }
 }
 
 async function requestStartTransfer() {
@@ -2309,6 +2379,11 @@ watch(
         </Button>
         <Button variant="outline" size="sm" :disabled="!canSaveConfig || isSubmitting" @click="saveConfigTask">
           {{ activeTaskId ? t("transfer.saveConfig") : t("transfer.saveAsNewTask") }}
+        </Button>
+        <Button variant="outline" size="sm" :disabled="!canStart || isSubmitting" @click="startStructureSync">
+          <Loader2 v-if="structureSyncLoading" class="w-3.5 h-3.5 mr-1.5 animate-spin" />
+          <GitCompareArrows v-else class="w-3.5 h-3.5 mr-1.5" />
+          {{ t("transfer.structureSync") }}
         </Button>
         <Button size="sm" :disabled="!canStart || isSubmitting" @click="requestStartTransfer">
           <Loader2 v-if="isSubmitting" class="w-3.5 h-3.5 mr-1.5 animate-spin" />

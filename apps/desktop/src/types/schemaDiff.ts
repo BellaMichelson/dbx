@@ -259,6 +259,54 @@ export interface SchemaDiffConfig {
   options: SchemaDiffCompareOptions;
 }
 
+/** Phases emitted by the backend during a schema-diff deploy. */
+export type SchemaDiffDeployPhase =
+  | "statement-start"
+  | "statement-success"
+  | "statement-failure"
+  | "committing"
+  | "committed"
+  | "rolling-back"
+  | "rolled-back"
+  | "mixed";
+
+/** One real backend progress event; `statementIndex` is zero-based. */
+export interface SchemaDiffDeployProgressEvent {
+  executionId: string;
+  eventIndex: number;
+  statementIndex: number;
+  total: number;
+  phase: SchemaDiffDeployPhase;
+  sql: string;
+  executionTimeMs: number;
+  error?: string;
+}
+
+/** Client-side lifecycle state of a single statement. */
+export type SchemaSyncStatementStatus =
+  | "pending"
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "skipped";
+
+/** Final transaction outcome reported by the deploy result. */
+export type SchemaSyncTransactionStatus =
+  | "pending"
+  | "committing"
+  | "committed"
+  | "rolled-back"
+  | "mixed"
+  | "unknown";
+
+export interface SchemaSyncStatementState {
+  index: number;
+  sql: string;
+  status: SchemaSyncStatementStatus;
+  executionTimeMs?: number;
+  error?: string;
+}
+
 export interface SchemaDiffOptionItem {
   id: BooleanSchemaDiffCompareOptionKey;
   labelKey: string;

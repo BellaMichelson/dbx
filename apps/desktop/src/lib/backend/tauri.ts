@@ -19,7 +19,7 @@ import type { McpAccessPolicy, McpAccessRule, McpSubScopeMode, McpToolCatalog, P
 import type { DatabaseBackupCommand, DatabaseBackupBackgroundStatus } from "@/lib/backup/backgroundDatabaseBackup";
 import type { NativeJobContext, NativeJobDetails, NativeJobList, NativeJobListRequest, NativeJobRequest, NativeJobOperationStatus, NativeJobPreparedPlan, NativeJobRef, NativeJobReferenceCatalog, NativeJobReferenceListRequest } from "@/lib/database/nativeJobs";
 import { functionDiffsToWire, functionInfoFromWire, schemaDiffPreparationFromWire, schemaDiffPreparationToWire, type FunctionInfoWire, type SchemaDiffPreparationWire } from "./functionInfoTransport";
-import type { OracleRoutineSnapshot, OracleRoutineOperation, OracleRoutineOperationObservation, OracleRoutineSaveInput, OracleRoutinePlanInput, OracleRoutinePlan, OracleRoutineReadOptions, OracleRoutineIdentity } from "@/types/schemaDiff";
+import type { OracleRoutineSnapshot, OracleRoutineOperation, OracleRoutineOperationObservation, OracleRoutineSaveInput, OracleRoutinePlanInput, OracleRoutinePlan, OracleRoutineReadOptions, OracleRoutineIdentity, SchemaDiffDeployPhase } from "@/types/schemaDiff";
 import type { PlDebugBootstrap, PlDebugSessionRef, PlDebugStartIntent, PlDebugOperationRequest, PlDebugReadRequest, PlDebugReceipt, PlDebugSnapshot } from "@/lib/debug/plDebugProtocol";
 import type { PlDebugInspectRequest, PlDebugInspectResult, PlDebugCompileIntent, PlDebugCompileRef, PlDebugCompileReceipt } from "@/lib/debug/plDebugProtocol";
 import type { SqlStatementSyntaxDialect } from "@/lib/sql/sqlParameters";
@@ -2554,14 +2554,53 @@ export async function executeScript(connectionId: string, database: string, sql:
   return invoke("execute_script", { connectionId, database, sql, schema });
 }
 
-export async function executeScriptWith2pc(connectionId: string, database: string, statements: string[], schema?: string, destructiveConfirmed = false): Promise<TransactionLog> {
+export async function executeScriptWith2pc(connectionId: string, database: string, statements: string[], schema?: string, destructiveConfirmed = false, executionId?: string): Promise<TransactionLog> {
   return invoke("execute_script_with_2pc", {
     connectionId,
     database,
     statements,
     schema,
     destructiveConfirmed,
+    executionId,
   });
+}
+
+export interface SchemaDiffDeployProgressEvent {
+  executionId: string;
+  eventIndex: number;
+  statementIndex: number;
+  total: number;
+  phase: SchemaDiffDeployPhase;
+  sql: string;
+  executionTimeMs: number;
+  error?: string;
+}
+
+/** Subscribe to real per-statement deploy events before starting execution. */
+export async function subscribeSchemaDiffDeployProgress(
+  executionId: string,
+  onProgress: (event: SchemaDiffDeployProgressEvent) => void,
+): Promise<() => void> {
+  return listen<SchemaDiffDeployProgressEvent>("schema-diff-deploy-progress", (event) => {
+    if (event.payload.executionId === executionId) onProgress(event.payload);
+  });
+}
+
+export async function executeScriptWith2pcWithProgress(
+  connectionId: string,
+  database: string,
+  statements: string[],
+  onProgress: (event: SchemaDiffDeployProgressEvent) => void,
+  schema?: string,
+  destructiveConfirmed = false,
+  executionId = uuid(),
+): Promise<TransactionLog> {
+  const unlisten = await subscribeSchemaDiffDeployProgress(executionId, onProgress);
+  try {
+    return await executeScriptWith2pc(connectionId, database, statements, schema, destructiveConfirmed, executionId);
+  } finally {
+    unlisten();
+  }
 }
 
 export async function executeInTransaction(connectionId: string, database: string, statements: string[], schema?: string, catalog?: string, boundStatements?: BlobBoundStatement[]): Promise<QueryResult> {
