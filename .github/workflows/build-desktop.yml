@@ -2,6 +2,9 @@ name: Build Desktop (local changes)
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - build/desktop-exe
 
 permissions:
   contents: read
